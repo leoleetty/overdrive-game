@@ -18,6 +18,12 @@ async function rate(db,key,max,windowMs){let now=Date.now(),bucket=Math.floor(no
 function stageMode(stage,mode){return Number.isInteger(stage)&&stage>=0&&stage<counts.length&&(mode==='normal'||mode==='ex');}
 // Preserve the original D1 runs table and all existing scores. The new table is created automatically.
 async function ensureGodRuns(db){await db.prepare(`CREATE TABLE IF NOT EXISTS runs_god (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), stage INTEGER NOT NULL CHECK(stage BETWEEN 12 AND 14), mode TEXT NOT NULL CHECK(mode IN ('normal','ex')), started_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)`).run();}
+let socialSchema;
+function ensureSocial(db){if(!socialSchema)socialSchema=db.batch([
+ db.prepare('CREATE TABLE IF NOT EXISTS online_presence (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, seen_at INTEGER NOT NULL, activity TEXT NOT NULL)'),
+ db.prepare('CREATE INDEX IF NOT EXISTS online_presence_seen ON online_presence(seen_at)'),
+ db.prepare('CREATE TABLE IF NOT EXISTS online_chat (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(id), message TEXT NOT NULL, created_at INTEGER NOT NULL)')
+ ]).catch(e=>{socialSchema=null;throw e});return socialSchema;}
 async function body(req){if(!req.headers.get('Content-Type')?.startsWith('application/json'))throw new Error('body');const raw=await req.text();if(raw.length>4096)throw new Error('body');const value=JSON.parse(raw);if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('body');return value;}
 export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.DB)return fail('D1 DB 연결이 필요합니다.',503);const db=env.DB,path=url.pathname,method=req.method;try{
  if(method==='POST'&&req.headers.get('Origin')!==url.origin)return fail('잘못된 요청 출처입니다.',403);
@@ -32,6 +38,30 @@ export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.path
   const u=await db.prepare('SELECT * FROM users WHERE username=?').bind(username).first();const ph=await passwordHash(p,u?.salt||'00000000000000000000000000000000');if(!u||!equal(ph,u.password_hash))return fail('아이디 또는 비밀번호가 틀렸습니다.',401);return newSession(db,u,req);
  }
  if(path==='/api/logout'&&method==='POST'){const t=tokenOf(req);if(/^[a-f0-9]{64}$/.test(t))await db.prepare('DELETE FROM sessions WHERE token_hash=?').bind(await hash(t)).run();return reply({ok:true},200,{'Set-Cookie':cookie('',0)});}
+ if(path==='/api/progress'&&method==='GET'){
+  const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);
+  const rows=await db.prepare('SELECT stage,mode,best_ms,last_ms FROM scores WHERE user_id=? ORDER BY stage,mode').bind(u.id).all();return reply({records:rows.results});
+ }
+ if(path==='/api/social'&&method==='POST'){
+  const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req),now=Date.now();
+  if(!await rate(db,'social:'+u.id,60,60000))return fail('접속 갱신 요청이 너무 많습니다.',429);
+  await ensureSocial(db);let activity='lobby';if(stageMode(b.stage,b.mode)&&b.activity==='play')activity='play:'+b.stage+':'+b.mode;else if(b.activity==='pause'&&stageMode(b.stage,b.mode))activity='pause:'+b.stage+':'+b.mode;
+  const token=await hash(tokenOf(req));
+  const results=await db.batch([
+   db.prepare('INSERT INTO online_presence(token_hash,user_id,seen_at,activity) VALUES (?,?,?,?) ON CONFLICT(token_hash) DO UPDATE SET seen_at=excluded.seen_at,activity=excluded.activity').bind(token,u.id,now,activity),
+   db.prepare(`SELECT u.username,p.activity FROM online_presence p JOIN sessions s ON s.token_hash=p.token_hash AND s.user_id=p.user_id JOIN users u ON u.id=p.user_id WHERE p.seen_at>? AND s.expires_at>? AND p.token_hash=(SELECT p2.token_hash FROM online_presence p2 JOIN sessions s2 ON s2.token_hash=p2.token_hash AND s2.user_id=p2.user_id WHERE p2.user_id=p.user_id AND p2.seen_at>? AND s2.expires_at>? ORDER BY p2.seen_at DESC,p2.token_hash DESC LIMIT 1) ORDER BY u.username COLLATE NOCASE`).bind(now-45000,now,now-45000,now),
+   db.prepare('SELECT c.id,u.username,c.message,c.created_at FROM online_chat c JOIN users u ON u.id=c.user_id ORDER BY c.id DESC LIMIT 60'),
+   db.prepare('SELECT stage,mode,best_ms,last_ms FROM scores WHERE user_id=? ORDER BY stage,mode').bind(u.id)
+  ]);
+  if(Math.random()<.025)ctx.waitUntil(db.batch([db.prepare('DELETE FROM online_presence WHERE seen_at<?').bind(now-DAY),db.prepare('DELETE FROM online_chat WHERE id < (SELECT COALESCE(MAX(id),0)-1000 FROM online_chat)'),db.prepare('DELETE FROM rate_limits WHERE expires_at<?').bind(now)]).catch(()=>{}));
+  return reply({players:results[1].results,messages:results[2].results.reverse(),records:results[3].results});
+ }
+ if(path==='/api/chat'&&method==='POST'){
+  const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req);const message=typeof b.message==='string'?b.message.trim().replace(/[\r\n\t]+/g,' '):'';
+  if(!message||Array.from(message).length>200||/[\u0000-\u001f\u007f]/.test(message))return fail('채팅은 1~200자까지 입력할 수 있습니다.');
+  if(!await rate(db,'chat:'+u.id,8,30000))return fail('채팅이 너무 빠릅니다. 잠시 후 보내세요.',429);
+  await ensureSocial(db);await db.prepare('INSERT INTO online_chat(user_id,message,created_at) VALUES (?,?,?)').bind(u.id,message,Date.now()).run();return reply({ok:true});
+ }
  if(path==='/api/leaderboard'&&method==='GET'){
   const stage=Number(url.searchParams.get('stage')),mode=url.searchParams.get('mode');if(!url.searchParams.has('stage')||!stageMode(stage,mode))return fail('잘못된 맵입니다.');
   const rows=await db.prepare('SELECT u.username,s.best_ms FROM scores s JOIN users u ON u.id=s.user_id WHERE s.stage=? AND s.mode=? ORDER BY s.best_ms,s.achieved_at,s.user_id LIMIT 30').bind(stage,mode).all();const u=await auth(db,req);let mine=null;if(u){mine=await db.prepare('SELECT best_ms,last_ms FROM scores WHERE user_id=? AND stage=? AND mode=?').bind(u.id,stage,mode).first();if(mine){const r=await db.prepare('SELECT COUNT(*)+1 AS rank FROM scores WHERE stage=? AND mode=? AND best_ms<?').bind(stage,mode,mine.best_ms).first();mine.rank=r.rank;}}return reply({rows:rows.results,mine});
@@ -40,13 +70,13 @@ export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.path
   const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req);const now=Date.now();
   if(path==='/api/start'){
    if(!stageMode(b.stage,b.mode))return fail('잘못된 맵입니다.');if(!await rate(db,'start:'+u.id,120,600000))return fail('시작 요청이 너무 많습니다. 잠시 후 다시 시도하세요.',429);
-   await ensureGodRuns(db);const god=b.stage>=12,table=god?'runs_god':'runs',id=(god?'g':'')+random();await db.batch([db.prepare('DELETE FROM runs WHERE user_id=? AND used=0').bind(u.id),db.prepare('DELETE FROM runs_god WHERE user_id=? AND used=0').bind(u.id),db.prepare(`INSERT INTO ${table} VALUES (?,?,?,?,?,0)`).bind(id,u.id,b.stage,b.mode,now)]);
+   await ensureGodRuns(db);const god=b.stage>=12,table=god?'runs_god':'runs',id=(god?'g':'')+random();await db.prepare(`INSERT INTO ${table} VALUES (?,?,?,?,?,0)`).bind(id,u.id,b.stage,b.mode,now).run();
    // Periodic cleanup, outside the response path.
    if(Math.random()<.03)ctx.waitUntil(db.batch([db.prepare('DELETE FROM runs WHERE started_at<?').bind(now-DAY),db.prepare('DELETE FROM runs_god WHERE started_at<?').bind(now-DAY),db.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now),db.prepare('DELETE FROM rate_limits WHERE expires_at<?').bind(now)]).catch(()=>{}));
    return reply({run:id});
   }
   if(typeof b.run!=='string'||! /^g?[a-f0-9]{64}$/.test(b.run))return fail('잘못된 도전 번호입니다.');
-  const god=b.run.startsWith('g'),table=god?'runs_god':'runs';if(god)await ensureGodRuns(db);const r=await db.prepare(`SELECT * FROM ${table} WHERE id=? AND user_id=? AND used=0`).bind(b.run,u.id).first();if(!r)return fail('이미 종료되었거나 유효하지 않은 도전입니다.',409);
+  const god=b.run.startsWith('g'),table=god?'runs_god':'runs';if(god)await ensureGodRuns(db);const r=await db.prepare(`SELECT * FROM ${table} WHERE id=? AND user_id=?`).bind(b.run,u.id).first();if(!r)return fail('유효하지 않은 도전입니다.',409);if(r.used){const mine=await db.prepare('SELECT best_ms,last_ms FROM scores WHERE user_id=? AND stage=? AND mode=?').bind(u.id,r.stage,r.mode).first();if(!mine)return fail('저장된 기록이 없습니다.',409);const rank=await db.prepare('SELECT COUNT(*)+1 AS rank FROM scores WHERE stage=? AND mode=? AND best_ms<?').bind(r.stage,r.mode,mine.best_ms).first();return reply({time_ms:mine.last_ms,best_ms:mine.best_ms,rank:rank.rank,already_saved:true});}
   const ms=now-r.started_at;const lower=Math.floor((700+counts[r.stage]*900-110)/4000*1000);if(ms<lower||ms>DAY)return fail('기록 검증 실패: 너무 짧거나 만료된 도전입니다.',400);
   // Both statements run atomically; the unused ticket predicate prevents duplicate submissions.
   const result=await db.batch([db.prepare(`INSERT INTO scores(user_id,stage,mode,best_ms,last_ms,achieved_at) SELECT user_id,stage,mode,?,?,? FROM ${table} WHERE id=? AND user_id=? AND used=0 ON CONFLICT(user_id,stage,mode) DO UPDATE SET last_ms=excluded.last_ms,achieved_at=CASE WHEN excluded.best_ms<scores.best_ms THEN excluded.achieved_at ELSE scores.achieved_at END,best_ms=MIN(scores.best_ms,excluded.best_ms)`).bind(ms,ms,now,b.run,u.id),db.prepare(`UPDATE ${table} SET used=1 WHERE id=? AND user_id=? AND used=0`).bind(b.run,u.id)]);if(!result[1].meta.changes)return fail('이미 제출된 기록입니다.',409);
