@@ -22,7 +22,10 @@ let socialSchema;
 function ensureSocial(db){if(!socialSchema)socialSchema=db.batch([
  db.prepare('CREATE TABLE IF NOT EXISTS online_presence (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, seen_at INTEGER NOT NULL, activity TEXT NOT NULL)'),
  db.prepare('CREATE INDEX IF NOT EXISTS online_presence_seen ON online_presence(seen_at)'),
- db.prepare('CREATE TABLE IF NOT EXISTS online_chat (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(id), message TEXT NOT NULL, created_at INTEGER NOT NULL)')
+ db.prepare('CREATE TABLE IF NOT EXISTS online_chat (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(id), message TEXT NOT NULL, created_at INTEGER NOT NULL)'),
+ db.prepare('CREATE TABLE IF NOT EXISTS online_private_chat (id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id TEXT NOT NULL REFERENCES users(id), recipient_id TEXT NOT NULL REFERENCES users(id), message TEXT NOT NULL, created_at INTEGER NOT NULL)'),
+ db.prepare('CREATE INDEX IF NOT EXISTS online_private_sender ON online_private_chat(sender_id,id DESC)'),
+ db.prepare('CREATE INDEX IF NOT EXISTS online_private_recipient ON online_private_chat(recipient_id,id DESC)')
  ]).catch(e=>{socialSchema=null;throw e});return socialSchema;}
 async function body(req){if(!req.headers.get('Content-Type')?.startsWith('application/json'))throw new Error('body');const raw=await req.text();if(raw.length>4096)throw new Error('body');const value=JSON.parse(raw);if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('body');return value;}
 export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.DB)return fail('D1 DB 연결이 필요합니다.',503);const db=env.DB,path=url.pathname,method=req.method;try{
@@ -51,16 +54,20 @@ export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.path
    db.prepare('INSERT INTO online_presence(token_hash,user_id,seen_at,activity) VALUES (?,?,?,?) ON CONFLICT(token_hash) DO UPDATE SET seen_at=excluded.seen_at,activity=excluded.activity').bind(token,u.id,now,activity),
    db.prepare(`SELECT u.username,p.activity FROM online_presence p JOIN sessions s ON s.token_hash=p.token_hash AND s.user_id=p.user_id JOIN users u ON u.id=p.user_id WHERE p.seen_at>? AND s.expires_at>? AND p.token_hash=(SELECT p2.token_hash FROM online_presence p2 JOIN sessions s2 ON s2.token_hash=p2.token_hash AND s2.user_id=p2.user_id WHERE p2.user_id=p.user_id AND p2.seen_at>? AND s2.expires_at>? ORDER BY p2.seen_at DESC,p2.token_hash DESC LIMIT 1) ORDER BY u.username COLLATE NOCASE`).bind(now-45000,now,now-45000,now),
    db.prepare('SELECT c.id,u.username,c.message,c.created_at FROM online_chat c JOIN users u ON u.id=c.user_id ORDER BY c.id DESC LIMIT 60'),
-   db.prepare('SELECT stage,mode,best_ms,last_ms FROM scores WHERE user_id=? ORDER BY stage,mode').bind(u.id)
+   db.prepare('SELECT stage,mode,best_ms,last_ms FROM scores WHERE user_id=? ORDER BY stage,mode').bind(u.id),
+   db.prepare('SELECT c.id,s.username,r.username AS recipient,c.message,c.created_at FROM online_private_chat c JOIN users s ON s.id=c.sender_id JOIN users r ON r.id=c.recipient_id WHERE c.sender_id=? OR c.recipient_id=? ORDER BY c.id DESC LIMIT 150').bind(u.id,u.id)
   ]);
   if(Math.random()<.025)ctx.waitUntil(db.batch([db.prepare('DELETE FROM online_presence WHERE seen_at<?').bind(now-DAY),db.prepare('DELETE FROM online_chat WHERE id < (SELECT COALESCE(MAX(id),0)-1000 FROM online_chat)'),db.prepare('DELETE FROM rate_limits WHERE expires_at<?').bind(now)]).catch(()=>{}));
-  return reply({players:results[1].results,messages:results[2].results.reverse(),records:results[3].results});
+  return reply({players:results[1].results,messages:results[2].results.reverse(),records:results[3].results,privateMessages:results[4].results.reverse()});
  }
  if(path==='/api/chat'&&method==='POST'){
   const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req);const message=typeof b.message==='string'?b.message.trim().replace(/[\r\n\t]+/g,' '):'';
   if(!message||Array.from(message).length>200||/[\u0000-\u001f\u007f]/.test(message))return fail('채팅은 1~200자까지 입력할 수 있습니다.');
   if(!await rate(db,'chat:'+u.id,8,30000))return fail('채팅이 너무 빠릅니다. 잠시 후 보내세요.',429);
-  await ensureSocial(db);await db.prepare('INSERT INTO online_chat(user_id,message,created_at) VALUES (?,?,?)').bind(u.id,message,Date.now()).run();return reply({ok:true});
+  await ensureSocial(db);const channel=b.channel===undefined?'global':b.channel;
+  if(channel==='global'){if(b.recipient!=null)return fail('전체 채팅에는 받는 사람을 지정할 수 없습니다.');await db.prepare('INSERT INTO online_chat(user_id,message,created_at) VALUES (?,?,?)').bind(u.id,message,Date.now()).run();}
+  else if(channel==='private'){if(typeof b.recipient!=='string'||! /^[A-Za-z0-9_가-힣]{3,20}$/.test(b.recipient))return fail('받는 사람을 선택하세요.');const recipient=await db.prepare('SELECT id FROM users WHERE username=?').bind(b.recipient).first();if(!recipient)return fail('존재하지 않는 플레이어입니다.',404);if(recipient.id===u.id)return fail('자기 자신에게는 개인 채팅을 보낼 수 없습니다.');await db.prepare('INSERT INTO online_private_chat(sender_id,recipient_id,message,created_at) VALUES (?,?,?,?)').bind(u.id,recipient.id,message,Date.now()).run();}
+  else return fail('잘못된 채팅 종류입니다.');return reply({ok:true});
  }
  if(path==='/api/leaderboard'&&method==='GET'){
   const stage=Number(url.searchParams.get('stage')),mode=url.searchParams.get('mode');if(!url.searchParams.has('stage')||!stageMode(stage,mode))return fail('잘못된 맵입니다.');
