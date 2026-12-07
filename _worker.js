@@ -28,6 +28,24 @@ function ensureSocial(db){if(!socialSchema)socialSchema=db.batch([
  db.prepare('CREATE INDEX IF NOT EXISTS online_private_sender ON online_private_chat(sender_id,id DESC)'),
  db.prepare('CREATE INDEX IF NOT EXISTS online_private_recipient ON online_private_chat(recipient_id,id DESC)')
  ]).catch(e=>{socialSchema=null;throw e});return socialSchema;}
+// Live spectator relay, using the existing D1 binding (no new service required).
+let liveSchema;
+function ensureLive(db){if(!liveSchema)liveSchema=db.batch([
+ db.prepare('CREATE TABLE IF NOT EXISTS live_sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, target_id TEXT, snapshot TEXT, seen_at INTEGER NOT NULL)'),
+ db.prepare('CREATE INDEX IF NOT EXISTS live_user ON live_sessions(user_id,seen_at)'),
+ db.prepare('CREATE INDEX IF NOT EXISTS live_target ON live_sessions(target_id,seen_at)')
+]).catch(e=>{liveSchema=null;throw e});return liveSchema;}
+const LIVE_TTL=8000;
+function validFrame(f){
+ if(!f||!stageMode(f.stage,f.mode)||!['play','pause'].includes(f.activity)||!f.p||typeof f.p!=='object')return false;
+ const numeric=['x','y','w','h','vx','vy','face','dash','dashDir','wallLock','hitCD','dashCharges','dashRecharge','stun'];
+ if(!numeric.every(k=>typeof f.p[k]==='number'&&Number.isFinite(f.p[k])&&Math.abs(f.p[k])<1e7))return false;
+ if(f.p.w!==30||![18,34].includes(f.p.h)||![-1,1].includes(f.p.face)||![-1,1].includes(f.p.dashDir))return false;
+ if(!['ground','slide','landStun'].every(k=>typeof f.p[k]==='boolean'))return false;
+ if(!['cam','elapsed','hits','falls','cp','wall','shake','flash','msgT'].every(k=>typeof f[k]==='number'&&Number.isFinite(f[k])&&Math.abs(f[k])<1e8))return false;
+ return typeof f.msg==='string'&&f.msg.length<=100&&typeof f.run==='string'&&/^[a-f0-9]{16}$/.test(f.run)&&[f.orbs,f.shafts].every(a=>Array.isArray(a)&&a.length<=200&&a.every(x=>typeof x==='boolean'));
+}
+async function viewerCount(db,id,now){const row=await db.prepare('SELECT COUNT(DISTINCT l.user_id) AS n FROM live_sessions l JOIN sessions s ON s.token_hash=l.token_hash AND s.user_id=l.user_id WHERE l.target_id=? AND l.user_id<>? AND l.seen_at>? AND s.expires_at>?').bind(id,id,now-LIVE_TTL,now).first();return Number(row.n)||0;}
 async function body(req){if(!req.headers.get('Content-Type')?.startsWith('application/json'))throw new Error('body');const raw=await req.text();if(raw.length>4096)throw new Error('body');const value=JSON.parse(raw);if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('body');return value;}
 export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.DB)return fail('D1 DB 연결이 필요합니다.',503);const db=env.DB,path=url.pathname,method=req.method;try{
  if(method==='POST'&&req.headers.get('Origin')!==url.origin)return fail('잘못된 요청 출처입니다.',403);
@@ -46,10 +64,26 @@ export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.path
   const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);
   const rows=await db.prepare('SELECT stage,mode,best_ms,last_ms FROM scores WHERE user_id=? ORDER BY stage,mode').bind(u.id).all();return reply({records:rows.results});
  }
+ if(path==='/api/live'&&method==='POST'){
+  const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req),now=Date.now(),token=await hash(tokenOf(req));await ensureLive(db);
+  if(b.action==='leave'){await db.prepare('DELETE FROM live_sessions WHERE token_hash=?').bind(token).run();return reply({ok:true});}
+  let target=null,frame=null;
+  if(b.action==='publish'){if(!validFrame(b.frame))return fail('잘못된 관전 데이터입니다.');frame=JSON.stringify(b.frame);}
+  else if(b.action==='watch'){
+   if(typeof b.target!=='string'||! /^[A-Za-z0-9_가-힣]{3,20}$/.test(b.target))return fail('관전할 아이디를 선택하세요.');
+   target=await db.prepare('SELECT id,username FROM users WHERE username=?').bind(b.target).first();if(!target||target.id===u.id)return fail('관전할 수 없는 플레이어입니다.',404);
+  }else return fail('잘못된 관전 요청입니다.');
+  // One relay row per authenticated session; a switch between play and watch replaces it.
+  await db.prepare('INSERT INTO live_sessions(token_hash,user_id,target_id,snapshot,seen_at) VALUES (?,?,?,?,?) ON CONFLICT(token_hash) DO UPDATE SET target_id=excluded.target_id,snapshot=excluded.snapshot,seen_at=excluded.seen_at WHERE live_sessions.seen_at<=excluded.seen_at-250 OR live_sessions.target_id IS NOT excluded.target_id OR (live_sessions.snapshot IS NULL)<>(excluded.snapshot IS NULL)').bind(token,u.id,target?.id??null,frame,now).run();
+  if(Math.random()<.005)ctx.waitUntil(db.prepare('DELETE FROM live_sessions WHERE seen_at<?').bind(now-DAY).run().catch(()=>{}));
+  if(!target)return reply({viewers:await viewerCount(db,u.id,now)});
+  const live=await db.prepare('SELECT l.snapshot,l.seen_at FROM live_sessions l JOIN sessions s ON s.token_hash=l.token_hash AND s.user_id=l.user_id WHERE l.user_id=? AND l.snapshot IS NOT NULL AND l.seen_at>? AND s.expires_at>? ORDER BY l.seen_at DESC,l.token_hash DESC LIMIT 1').bind(target.id,now-LIVE_TTL,now).first();
+  return reply({target:target.username,frame:live?JSON.parse(live.snapshot):null,stamp:live?.seen_at??null,viewers:await viewerCount(db,target.id,now)});
+ }
  if(path==='/api/social'&&method==='POST'){
   const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req),now=Date.now();
   if(!await rate(db,'social:'+u.id,60,60000))return fail('접속 갱신 요청이 너무 많습니다.',429);
-  await ensureSocial(db);let activity='lobby';if(stageMode(b.stage,b.mode)&&b.activity==='play')activity='play:'+b.stage+':'+b.mode;else if(b.activity==='pause'&&stageMode(b.stage,b.mode))activity='pause:'+b.stage+':'+b.mode;
+  await ensureSocial(db);let activity='lobby';if(stageMode(b.stage,b.mode)&&b.activity==='play')activity='play:'+b.stage+':'+b.mode;else if(b.activity==='pause'&&stageMode(b.stage,b.mode))activity='pause:'+b.stage+':'+b.mode;else if(b.activity==='watch')activity='watch';
   const token=await hash(tokenOf(req));
   const results=await db.batch([
    db.prepare('INSERT INTO online_presence(token_hash,user_id,seen_at,activity) VALUES (?,?,?,?) ON CONFLICT(token_hash) DO UPDATE SET seen_at=excluded.seen_at,activity=excluded.activity').bind(token,u.id,now,activity),
