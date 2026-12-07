@@ -65,7 +65,14 @@ export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.path
   const rows=await db.prepare('SELECT stage,mode,best_ms,last_ms FROM scores WHERE user_id=? ORDER BY stage,mode').bind(u.id).all();return reply({records:rows.results});
  }
  if(path==='/api/live'&&method==='POST'){
-  const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req),now=Date.now(),token=await hash(tokenOf(req));await ensureLive(db);
+  const u=await auth(db,req);if(!u)return fail('로그인이 필요합니다.',401);const b=await body(req),now=Date.now();await ensureLive(db);
+  // Read-only fast polling: authenticated watchers refresh their relay presence separately.
+  if(b.action==='watch'&&b.heartbeat===false){
+   if(typeof b.target!=='string'||! /^[A-Za-z0-9_가-힣]{3,20}$/.test(b.target))return fail('관전할 아이디를 선택하세요.');
+   const live=await db.prepare('SELECT l.snapshot,l.seen_at FROM users u JOIN live_sessions l ON l.user_id=u.id JOIN sessions s ON s.token_hash=l.token_hash AND s.user_id=l.user_id WHERE u.username=? AND u.id<>? AND l.snapshot IS NOT NULL AND l.seen_at>? AND s.expires_at>? ORDER BY l.seen_at DESC,l.token_hash DESC LIMIT 1').bind(b.target,u.id,now-LIVE_TTL,now).first();
+   return reply({target:b.target,frame:live?JSON.parse(live.snapshot):null,stamp:live?.seen_at??null});
+  }
+  const token=await hash(tokenOf(req));
   if(b.action==='leave'){await db.prepare('DELETE FROM live_sessions WHERE token_hash=?').bind(token).run();return reply({ok:true});}
   let target=null,frame=null;
   if(b.action==='publish'){if(!validFrame(b.frame))return fail('잘못된 관전 데이터입니다.');frame=JSON.stringify(b.frame);}
@@ -74,7 +81,7 @@ export default {async fetch(req,env,ctx){const url=new URL(req.url);if(!url.path
    target=await db.prepare('SELECT id,username FROM users WHERE username=?').bind(b.target).first();if(!target||target.id===u.id)return fail('관전할 수 없는 플레이어입니다.',404);
   }else return fail('잘못된 관전 요청입니다.');
   // One relay row per authenticated session; a switch between play and watch replaces it.
-  await db.prepare('INSERT INTO live_sessions(token_hash,user_id,target_id,snapshot,seen_at) VALUES (?,?,?,?,?) ON CONFLICT(token_hash) DO UPDATE SET target_id=excluded.target_id,snapshot=excluded.snapshot,seen_at=excluded.seen_at WHERE live_sessions.seen_at<=excluded.seen_at-250 OR live_sessions.target_id IS NOT excluded.target_id OR (live_sessions.snapshot IS NULL)<>(excluded.snapshot IS NULL)').bind(token,u.id,target?.id??null,frame,now).run();
+  await db.prepare('INSERT INTO live_sessions(token_hash,user_id,target_id,snapshot,seen_at) VALUES (?,?,?,?,?) ON CONFLICT(token_hash) DO UPDATE SET target_id=excluded.target_id,snapshot=excluded.snapshot,seen_at=excluded.seen_at WHERE live_sessions.seen_at<=excluded.seen_at-150 OR live_sessions.target_id IS NOT excluded.target_id OR (live_sessions.snapshot IS NULL)<>(excluded.snapshot IS NULL)').bind(token,u.id,target?.id??null,frame,now).run();
   if(Math.random()<.005)ctx.waitUntil(db.prepare('DELETE FROM live_sessions WHERE seen_at<?').bind(now-DAY).run().catch(()=>{}));
   if(!target)return reply({viewers:await viewerCount(db,u.id,now)});
   const live=await db.prepare('SELECT l.snapshot,l.seen_at FROM live_sessions l JOIN sessions s ON s.token_hash=l.token_hash AND s.user_id=l.user_id WHERE l.user_id=? AND l.snapshot IS NOT NULL AND l.seen_at>? AND s.expires_at>? ORDER BY l.seen_at DESC,l.token_hash DESC LIMIT 1').bind(target.id,now-LIVE_TTL,now).first();
